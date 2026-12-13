@@ -18,6 +18,7 @@ import org.lwjgl.opengl.GL30;
 
 import java.util.List;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
 
 import static org.lwjgl.opengl.GL11.GL_DEPTH_BUFFER_BIT;
 import static org.lwjgl.opengl.GL30C.*;
@@ -50,24 +51,9 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         this.data.thePipeline = this;
 
         //Bind the drawbuffers
-        var oDT = this.data.opaqueDrawTargets;
-        int[] binding = new int[oDT.length];
-        for (int i = 0; i < oDT.length; i++) {
-            binding[i] = GL30.GL_COLOR_ATTACHMENT0+i;
-            glNamedFramebufferTexture(this.fb.framebuffer.id, GL30.GL_COLOR_ATTACHMENT0+i, oDT[i], 0);
-        }
-        glNamedFramebufferDrawBuffers(this.fb.framebuffer.id, binding);
-
-        var tDT = this.data.translucentDrawTargets;
-        binding = new int[tDT.length];
-        for (int i = 0; i < tDT.length; i++) {
-            binding[i] = GL30.GL_COLOR_ATTACHMENT0+i;
-            glNamedFramebufferTexture(this.fbTranslucent.framebuffer.id, GL30.GL_COLOR_ATTACHMENT0+i, tDT[i], 0);
-        }
-        glNamedFramebufferDrawBuffers(this.fbTranslucent.framebuffer.id, binding);
-
-        this.fb.framebuffer.verify();
-        this.fbTranslucent.framebuffer.verify();
+        this.boundOpaqueTargets = new int[this.data.opaqueDrawTargets.length];
+        this.boundTranslucentTargets = new int[this.data.translucentDrawTargets.length];
+        this.bindDrawTargets();
 
         if (data.getUniforms() != null) {
             this.shaderUniforms = new GlBuffer(data.getUniforms().size());
@@ -112,9 +98,41 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         super.free0();
     }
 
+    private final int[] boundOpaqueTargets;
+    private final int[] boundTranslucentTargets;
+
+    //Iris recreates its render targets on resize, (re)attach them whenever the texture ids change
+    private void bindDrawTargets() {
+        boolean changed = attachTargets(this.fb.framebuffer.id, this.data.opaqueDrawTargets, this.boundOpaqueTargets);
+        changed |= attachTargets(this.fbTranslucent.framebuffer.id, this.data.translucentDrawTargets, this.boundTranslucentTargets);
+        if (changed) {
+            this.fb.framebuffer.verify();
+            this.fbTranslucent.framebuffer.verify();
+        }
+    }
+
+    private static boolean attachTargets(int framebuffer, IntSupplier[] targets, int[] bound) {
+        boolean changed = false;
+        int[] binding = new int[targets.length];
+        for (int i = 0; i < targets.length; i++) {
+            binding[i] = GL30.GL_COLOR_ATTACHMENT0+i;
+            int id = targets[i].getAsInt();
+            if (id != bound[i] || bound[i] == 0) {
+                glNamedFramebufferTexture(framebuffer, GL30.GL_COLOR_ATTACHMENT0+i, id, 0);
+                bound[i] = id;
+                changed = true;
+            }
+        }
+        if (changed) {
+            glNamedFramebufferDrawBuffers(framebuffer, binding);
+        }
+        return changed;
+    }
+
     @Override
     public void preSetup(Viewport<?> viewport) {
         super.preSetup(viewport);
+        this.bindDrawTargets();
         if (this.shaderUniforms != null) {
             //Update the uniforms
             long ptr = UploadStream.INSTANCE.uploadTo(this.shaderUniforms);

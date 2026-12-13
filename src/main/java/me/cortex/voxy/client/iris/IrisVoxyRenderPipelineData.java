@@ -26,6 +26,8 @@ import net.irisshaders.iris.pipeline.WorldRenderingPhase;
 import net.irisshaders.iris.targets.RenderTarget;
 import net.irisshaders.iris.targets.RenderTargets;
 import net.irisshaders.iris.targets.WorldRenderTargets;
+import net.irisshaders.iris.layer.GbufferPrograms;
+import net.irisshaders.iris.uniforms.CapturedRenderingState;
 import net.irisshaders.iris.uniforms.custom.CustomUniforms;
 import net.irisshaders.iris.uniforms.custom.cached.*;
 import org.joml.*;
@@ -45,8 +47,8 @@ import static org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER;
 
 public class IrisVoxyRenderPipelineData {
     public IrisVoxyRenderPipeline thePipeline;
-    public final int[] opaqueDrawTargets;
-    public final int[] translucentDrawTargets;
+    public final IntSupplier[] opaqueDrawTargets;
+    public final IntSupplier[] translucentDrawTargets;
     private final String opaquePatch;
     private final String translucentPatch;
     private final StructLayout uniforms;
@@ -61,7 +63,7 @@ public class IrisVoxyRenderPipelineData {
     public final boolean skipShaderDepthHackFix;
     public final boolean useDynamicFarPlane;
 
-    private IrisVoxyRenderPipelineData(IrisShaderPatch patch, int[] opaqueDrawTargets, int[] translucentDrawTargets, StructLayout uniformSet, Runnable blendingSetup, ImageSet imageSet, SSBOSet ssboSet) {
+    private IrisVoxyRenderPipelineData(IrisShaderPatch patch, IntSupplier[] opaqueDrawTargets, IntSupplier[] translucentDrawTargets, StructLayout uniformSet, Runnable blendingSetup, ImageSet imageSet, SSBOSet ssboSet) {
         this.opaqueDrawTargets = opaqueDrawTargets;
         this.translucentDrawTargets = translucentDrawTargets;
         this.opaquePatch = patch.getPatchOpaqueSource();
@@ -118,12 +120,14 @@ public class IrisVoxyRenderPipelineData {
         return new IrisVoxyRenderPipelineData(patch, opaqueDrawTargets, translucentDrawTargets, uniforms, patch.createBlendSetup(), imageSet, ssboSet);
     }
 
-    private static int[] getDrawBuffers(int[] targets, ImmutableSet<Integer> stageWritesToAlt, RenderTargets rt) {
-        int[] targetTextures = new int[targets.length];
+    //Iris 1.12 recreates the target textures on resize, so the GL ids have to be resolved when used
+    private static IntSupplier[] getDrawBuffers(int[] targets, ImmutableSet<Integer> stageWritesToAlt, RenderTargets rt) {
+        IntSupplier[] targetTextures = new IntSupplier[targets.length];
         for(int i = 0; i < targets.length; i++) {
             RenderTarget target = rt.getOrCreate(targets[i]);
             //Iris 1.12 no longer exposes raw GL texture names on render targets, go through the RenderPearl view instead
-            targetTextures[i] = glId(target.getTextureView(stageWritesToAlt.contains(targets[i]), false));
+            boolean alt = stageWritesToAlt.contains(targets[i]);
+            targetTextures[i] = () -> glId(target.getTextureView(alt, false));
         }
         return targetTextures;
     }
@@ -310,15 +314,27 @@ public class IrisVoxyRenderPipelineData {
         return glId(view);
     }
 
-    private static int resolveSampler(SamplerHolder.TextureBinding binding) {
-        if (binding.nativeSampler() != null) {
+    //At most 32 distinct descriptions exist, so these are never freed
+    private static final Map<GlSampler.Description, GlSampler> COMPARISON_SAMPLERS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    //A shadow sampler (sampler2DShadow) needs depth comparison on, which Iris' own sampler for the binding does not have
+    private static int resolveSampler(SamplerHolder.TextureBinding binding, boolean comparison) {
+        if (binding.nativeSampler() != null && !comparison) {
             GpuSampler sampler = binding.nativeSampler().get();
             if (sampler != null) {
                 return ((com.mojang.renderpearl.backend.opengl.GlSampler) sampler).getId();
             }
         }
         GlSampler sampler = binding.sampler().get();
-        return sampler == null ? -1 : sampler.getId();
+        if (sampler == null) {
+            return -1;
+        }
+        if (!comparison) {
+            return sampler.getId();
+        }
+        var d = sampler.description();
+        var key = new GlSampler.Description(d.linear(), d.linearMips(), d.mipmapped(), true, d.clamp());
+        return COMPARISON_SAMPLERS.computeIfAbsent(key, GlSampler::new).getId();
     }
 
     private static int P(int size, int align) {
@@ -327,7 +343,7 @@ public class IrisVoxyRenderPipelineData {
     private static int getSizeAndAlignment(UniformType type) {
         return switch (type) {
             case INT, FLOAT -> P(1,1);//Size, Alignment
-            case MAT3 -> P(4+4+3,4);//is funky as each row is a vec3 padded to a vec4
+            case MAT3 -> P(4*3,4);//3 columns, each a vec3 padded to a vec4
             case MAT4 -> P(4*4,4);
             case VEC2, VEC2I -> P(2,2);
             case VEC3, VEC3I -> P(3,4);
@@ -336,9 +352,9 @@ public class IrisVoxyRenderPipelineData {
     }
     private static int getUniformOrdering(UniformType type) {
         return switch (type) {
-            case MAT4, VEC4, VEC4I -> 0;
+            case MAT4, MAT3, VEC4, VEC4I -> 0;
             case VEC2, VEC2I -> 1;
-            case VEC3, VEC3I, MAT3 -> 2;
+            case VEC3, VEC3I -> 2;
             case INT, FLOAT -> 3;
         };
     }
@@ -369,12 +385,12 @@ public class IrisVoxyRenderPipelineData {
         for (String name : requested) {
             if (seenUniforms.contains(name)) continue;
             UniformWritingHolder holder = switch (name) {
-                case "entityId" -> intUniform(name, ()->-1);
+                case "entityId" -> intUniform(name, ()->CapturedRenderingState.INSTANCE.getCurrentRenderedEntity());
                 case "gtextureId" -> intUniform(name, ()->0);
-                case "renderStage" -> intUniform(name, ()->WorldRenderingPhase.TERRAIN_CUTOUT.ordinal());
+                case "renderStage" -> intUniform(name, ()->GbufferPrograms.getCurrentPhase().ordinal());
                 case "fogMode" -> intUniform(name, ()->0);
                 case "fogShape" -> intUniform(name, ()->-1);
-                case "iris_currentAlphaTest", "alphaTestRef" -> new UniformWritingHolder(name, UniformType.FLOAT, offset->ptr->MemoryUtil.memPutFloat(ptr+offset, 0.1f));
+                case "iris_currentAlphaTest", "alphaTestRef" -> new UniformWritingHolder(name, UniformType.FLOAT, offset->ptr->MemoryUtil.memPutFloat(ptr+offset, CapturedRenderingState.INSTANCE.getCurrentAlphaTest()));
                 default -> null;
             };
             if (holder != null) {
@@ -437,7 +453,9 @@ public class IrisVoxyRenderPipelineData {
             @Override
             public boolean addTextureSampler(TextureBinding binding, boolean defaultSampler, String... names) {
                 if (!this.hasSampler(names)) return false;
-                samplerSet.add(new TextureWSampler(this.name(names), ()->resolveTexture(binding), ()->resolveSampler(binding)));
+                var name = this.name(names);
+                boolean comparison = samplerDataSet.get(name).endsWith("Shadow");
+                samplerSet.add(new TextureWSampler(name, ()->resolveTexture(binding), ()->resolveSampler(binding, comparison)));
                 return true;
             }
 
